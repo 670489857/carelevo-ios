@@ -49,12 +49,14 @@ final class PumpSession: ObservableObject {
     @Published private(set) var logLines: [String] = []
     @Published private(set) var lastActionMessage: String?
     @Published var lastError: String?
+    @Published private(set) var settings: PumpSettings
 
 
     init() {
         let bluetooth = self.bluetooth
         self.client = CareLevoClient(transport: bluetooth)
         self.patch = Self.loadPatch()
+        self.settings = Self.loadSettings()
 
         bluetooth.objectWillChange
             .sink { [weak self] _ in self?.objectWillChange.send() }
