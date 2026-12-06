@@ -178,12 +178,11 @@ final class BluetoothController: NSObject, ObservableObject, PumpTransport {
     private func failAll(_ error: Error) {
         resumeConnect(.failure(error))
         resumeDiscover(.failure(error))
-        resumeNotify(.failure(error))
         resumeWrite(.failure(error))
     }
 }
 
-extension BluetoothController: CBCentralManagerDelegate {
+extension BluetoothController: CBCentralManagerDelegate, CBPeripheralDelegate {
 
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
         switch central.state {

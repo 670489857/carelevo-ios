@@ -148,7 +148,7 @@ final class PumpSession: ObservableObject {
         guard patch != nil else { return }
         safetyProgressSeconds = nil
         await run("安全自检") {
-            for try await frame in self.client.stream(CareLevo.safetyCheck()) {
+            for try await frame in await self.client.stream(CareLevo.safetyCheck()) {
                 if frame.isProgress {
                     self.safetyProgressSeconds = frame.durationSeconds
                     self.log("自检中，预计 \(frame.durationSeconds) 秒")
