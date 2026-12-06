@@ -218,7 +218,7 @@ final class ProtocolTests: XCTestCase {
 
         var response: [UInt8] = [0x84, 0x2A, 0x00]
         response += [0x02, 0x1C]       // 2 min 28 s
-        response += [0x01, 0x2C, 0x32] // 300.50 U left
+        response += [0x03, 0x00, 0x32] // 300.50 U left
         let decoded = try command.decoder(response)
         XCTAssertEqual(decoded.actionId, 42)
         XCTAssertEqual(decoded.resultCode, 0)
