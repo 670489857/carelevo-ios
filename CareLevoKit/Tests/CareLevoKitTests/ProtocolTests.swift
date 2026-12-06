@@ -59,7 +59,7 @@ final class ProtocolTests: XCTestCase {
 
         let command = try CareLevo.setTime(subId: 1, volume: 250, aidMode: 0, date: date, timeZone: calendar.timeZone)
         let body = command.encode()
-        XCTAssertEqual(Array(body.prefix(10)), [0x11, 0x01, 0x26, 0x0C, 0x06, 0x16, 0x1E, 0x05, 0x02, 0x32])
+        XCTAssertEqual(Array(body.prefix(10)), [0x11, 0x01, 0x1A, 0x0C, 0x06, 0x16, 0x1E, 0x05, 0x02, 0x32])
         XCTAssertEqual(body[10], 0x00)
         XCTAssertEqual(try command.decoder([0x71, 0x00]).resultCode, 0)
     }
@@ -119,7 +119,7 @@ final class ProtocolTests: XCTestCase {
     func testInfusionInfoDecode() throws {
         var frame: [UInt8] = [0x91, 0x00]
         frame += [0x03, 0x08]          // running 3 h 08 min
-        frame += [0x01, 0x2C, 0x32]    // 300.50 U remaining
+        frame += [0x03, 0x00, 0x32]    // 300.50 U remaining
         frame += [0x0A, 0x05]          // basal total 10.05
         frame += [0x02, 0x07]          // bolus total 2.07
         frame += [0x01, 0x01]
@@ -167,12 +167,12 @@ final class ProtocolTests: XCTestCase {
         let command = try CareLevo.basalProgram(update: false, seqNo: 0, speeds: [0.5, 0.75, 1.0])
         XCTAssertEqual(command.requestOpcode, 0x13)
         XCTAssertEqual(command.expectedOpcode, 0x73)
-        XCTAssertEqual(command.encode(), [0x13, 0x00, 0x00, 0x50, 0x00, 0x75, 0x01, 0x00])
+        XCTAssertEqual(command.encode(), [0x13, 0x00, 0x00, 0x32, 0x00, 0x4B, 0x01, 0x00])
 
         let update = try CareLevo.basalProgram(update: true, seqNo: 2, speeds: [1.25])
         XCTAssertEqual(update.requestOpcode, 0x21)
         XCTAssertEqual(update.expectedOpcode, 0x81)
-        XCTAssertEqual(update.encode(), [0x21, 0x02, 0x01, 0x25])
+        XCTAssertEqual(update.encode(), [0x21, 0x02, 0x01, 0x19])
     }
 
     func testPumpStopEncoding() throws {
