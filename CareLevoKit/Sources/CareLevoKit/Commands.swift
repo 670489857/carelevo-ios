@@ -181,6 +181,50 @@ public struct AlarmSnapshotResponse: Equatable {
     public let tier: AlarmTier
     public let infusing: Bool
     public let flags: AlarmFlags
+
+    /// One entry per active slot, carrying the cause code the clear command expects.
+    public var activeEntries: [ActiveAlarmEntry] {
+        var entries: [ActiveAlarmEntry] = []
+        func add(_ active: Bool, _ index: Int, _ cause: UInt8, _ key: String) {
+            if active {
+                entries.append(ActiveAlarmEntry(index: index, causeCode: cause, tier: tier, key: key))
+            }
+        }
+        add(flags.outOfInsulin, 2, 0x01, "outOfInsulin")
+        add(flags.operatingLifeExpired, 3, 0x02, "operatingLifeExpired")
+        add(flags.lowBattery, 4, 0x03, "lowBattery")
+        add(flags.outOfRangeTemperature, 5, 0x04, "outOfRangeTemperature")
+        add(flags.autoOff, 6, 0x05, "autoOff")
+        add(flags.unconnectedBLE, 7, 0x06, "unconnectedBLE")
+        add(flags.patchAppIncomplete, 8, 0x07, "patchAppIncomplete")
+        add(flags.startInsulin, 9, 0x08, "startInsulin")
+        add(flags.selfDiagnosisFailed, 10, 0x09, "selfDiagnosisFailed")
+        add(flags.patchExpired, 11, 0x0A, "patchExpired")
+        add(flags.patchError, 12, 0x0B, "patchError")
+        add(flags.occlusionDetected, 13, 0x0C, "occlusionDetected")
+        add(flags.userForcedTermination, 14, 0x00, "userForcedTermination")
+        return entries
+    }
+}
+
+public struct ActiveAlarmEntry: Equatable, Identifiable {
+    public let index: Int
+    public let causeCode: UInt8
+    public let tier: AlarmTier
+    public let key: String
+
+    public var id: String { "\(tier.rawValue)-\(index)" }
+
+    /// Only ALERT (critical) and NOTICE (notification) alarms are clearable on the wire;
+    /// WARNING (advisory) clears itself when the condition goes away.
+    public var isClearable: Bool {
+        tier == .critical || tier == .notification
+    }
+
+    /// The 0x47 alarm-type byte: 0xA2 for ALERT, 0xA3 for NOTICE.
+    public var clearTypeByte: UInt8 {
+        tier == .critical ? 0xA2 : 0xA3
+    }
 }
 
 public struct AlarmClearResponse: Equatable {
@@ -205,6 +249,21 @@ public struct ImmediateBolusResponse: Equatable {
 public struct BolusCancelResponse: Equatable {
     public let resultCode: UInt8
     public let infusedAmount: Double
+}
+
+public struct ExtendedBolusResponse: Equatable {
+    public let resultCode: UInt8
+    public let expectedTimeSeconds: Int
+}
+
+public struct InfusionThresholdResponse: Equatable {
+    public let type: UInt8
+    public let resultCode: UInt8
+}
+
+public struct NoticeThresholdResponse: Equatable {
+    public let thresholdType: UInt8
+    public var isSuccess: Bool { true } // arrival of 0x75 is the success signal
 }
 
 // MARK: - Commands
@@ -550,6 +609,64 @@ public enum CareLevo {
         }
     }
 
+    /// 0x25 → 0x85. Dual-wave bolus: immediate dose plus an extended portion delivered at
+    /// `extendedRate` (U/h) over the given duration.
+    public static func extendedBolus(
+        immediateDose: Double,
+        extendedRate: Double,
+        durationMinutes: Int
+    ) throws -> Command<ExtendedBolusResponse> {
+        guard (0...25.0).contains(immediateDose), immediateDose > 0 else {
+            throw ProtocolError.invalidValue("immediate dose out of 0...25 U")
+        }
+        guard (0.01...15.0).contains(extendedRate) else {
+            throw ProtocolError.invalidValue("extended rate out of 0.01...15 U/h")
+        }
+        guard (1...1440).contains(durationMinutes) else {
+            throw ProtocolError.invalidValue("extended duration out of 1...1440 min")
+        }
+        let immediate = try encodeUnitCenti(immediateDose)
+        let rate = try encodeUnitCenti(extendedRate)
+        let hours = durationMinutes / 60
+        let minutes = durationMinutes % 60
+        return Command(
+            requestOpcode: 0x25,
+            expectedOpcode: 0x85,
+            payload: [0x25, immediate[0], immediate[1], rate[0], rate[1], UInt8(hours), UInt8(minutes)]
+        ) { payload in
+            guard payload.count >= 4 else {
+                throw ProtocolError.truncated(expected: 4, actual: payload.count)
+            }
+            guard payload[0] == 0x85 else {
+                throw ProtocolError.unexpectedOpcode(expected: 0x85, actual: payload[0])
+            }
+            return ExtendedBolusResponse(
+                resultCode: payload[1],
+                expectedTimeSeconds: Int(payload[2]) * 60 + Int(payload[3])
+            )
+        }
+    }
+
+    /// 0x29 → 0x89. Cancels the running extended portion.
+    public static func cancelExtendedBolus() -> Command<BolusCancelResponse> {
+        Command(
+            requestOpcode: 0x29,
+            expectedOpcode: 0x89,
+            payload: [0x29]
+        ) { payload in
+            guard payload.count >= 4 else {
+                throw ProtocolError.truncated(expected: 4, actual: payload.count)
+            }
+            guard payload[0] == 0x89 else {
+                throw ProtocolError.unexpectedOpcode(expected: 0x89, actual: payload[0])
+            }
+            return BolusCancelResponse(
+                resultCode: payload[1],
+                infusedAmount: Double(payload[2]) + Double(payload[3]) / 100.0
+            )
+        }
+    }
+
     // MARK: Temp basal
 
     /// 0x23 → 0x83. Absolute temp basal; the byte-unit variant carries a trailing 0x00.
@@ -570,6 +687,25 @@ public enum CareLevo {
         )
     }
 
+    /// 0x23 → 0x83, percent variant: five bytes, no trailing 0x00.
+    public static func tempBasalPercent(percent: Double, durationMinutes: Int) throws -> Command<SimpleResultResponse> {
+        guard (0...200).contains(percent) else {
+            throw ProtocolError.invalidValue("temp basal percent out of 0...200")
+        }
+        guard (0...1440).contains(durationMinutes) else {
+            throw ProtocolError.invalidValue("temp basal duration out of 0...1440 min")
+        }
+        let value = percent / 100.0
+        let encoded = try encodeUnitCenti(value)
+        let hours = durationMinutes / 60
+        let minutes = durationMinutes % 60
+        return simple(
+            request: 0x23,
+            response: 0x83,
+            body: [0x23, encoded[0], encoded[1], UInt8(hours), UInt8(minutes)]
+        )
+    }
+
     /// 0x2D → 0x8D. Cancels the running temp basal.
     public static func cancelTempBasal() -> Command<SimpleResultResponse> {
         simple(request: 0x2D, response: 0x8D, body: [0x2D])
@@ -580,6 +716,55 @@ public enum CareLevo {
     /// 0x1D → 0x7D. Extra priming pulse after a failed safety check.
     public static func additionalPriming() -> Command<SimpleResultResponse> {
         simple(request: 0x1D, response: 0x7D, body: [0x1D])
+    }
+
+    // MARK: Settings
+
+    /// 0x17 → 0x77. Max basal speed (`maxVolume == false`) or max bolus volume (`true`).
+    public static func infusionThreshold(maxVolume: Bool, value: Double) throws -> Command<InfusionThresholdResponse> {
+        let range: ClosedRange<Double> = maxVolume ? 0.05...25.0 : 0.05...15.0
+        guard range.contains(value) else {
+            throw ProtocolError.invalidValue("threshold \(value) out of \(range)")
+        }
+        let encoded = try encodeUnitCenti(value)
+        return Command(
+            requestOpcode: 0x17,
+            expectedOpcode: 0x77,
+            payload: [0x17, maxVolume ? 0x01 : 0x00, encoded[0], encoded[1]]
+        ) { payload in
+            guard payload.count >= 3 else {
+                throw ProtocolError.truncated(expected: 3, actual: payload.count)
+            }
+            guard payload[0] == 0x77 else {
+                throw ProtocolError.unexpectedOpcode(expected: 0x77, actual: payload[0])
+            }
+            return InfusionThresholdResponse(type: payload[1], resultCode: payload[2])
+        }
+    }
+
+    /// 0x15 → 0x75. Reminder thresholds: low insulin (type 0, 20...50 U) or expiry (type 1, 24...167 h).
+    /// The reply carries no result byte; arrival is success.
+    public static func noticeThreshold(type: UInt8, value: Int) throws -> Command<NoticeThresholdResponse> {
+        let range: ClosedRange<Int> = type == 0 ? 20...50 : 24...167
+        guard type == 0 || type == 1 else {
+            throw ProtocolError.invalidValue("threshold type must be 0 or 1")
+        }
+        guard range.contains(value) else {
+            throw ProtocolError.invalidValue("threshold value out of \(range)")
+        }
+        return Command(
+            requestOpcode: 0x15,
+            expectedOpcode: 0x75,
+            payload: [0x15, type, UInt8(value)]
+        ) { payload in
+            guard payload.count >= 2 else {
+                throw ProtocolError.truncated(expected: 2, actual: payload.count)
+            }
+            guard payload[0] == 0x75 else {
+                throw ProtocolError.unexpectedOpcode(expected: 0x75, actual: payload[0])
+            }
+            return NoticeThresholdResponse(thresholdType: payload[1])
+        }
     }
 
     // MARK: Alarms

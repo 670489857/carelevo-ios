@@ -251,6 +251,54 @@ final class ProtocolTests: XCTestCase {
         XCTAssertEqual(try CareLevo.additionalPriming().decoder([0x7D, 0x00]).resultCode, 0)
     }
 
+
+    func testExtendedBolusEncodingAndCancel() throws {
+        let command = try CareLevo.extendedBolus(immediateDose: 1.5, extendedRate: 0.75, durationMinutes: 120)
+        XCTAssertEqual(command.encode(), [0x25, 0x01, 0x32, 0x00, 0x4B, 0x02, 0x00])
+        let decoded = try command.decoder([0x85, 0x00, 0x02, 0x1C])
+        XCTAssertEqual(decoded.resultCode, 0)
+        XCTAssertEqual(decoded.expectedTimeSeconds, 148)
+
+        let cancel = CareLevo.cancelExtendedBolus()
+        XCTAssertEqual(cancel.encode(), [0x29])
+        XCTAssertEqual(try cancel.decoder([0x89, 0x00, 0x02, 0x05]).infusedAmount, 2.05)
+    }
+
+    func testPercentTempBasalEncoding() throws {
+        let command = try CareLevo.tempBasalPercent(percent: 150, durationMinutes: 60)
+        XCTAssertEqual(command.encode(), [0x23, 0x01, 0x32, 0x01, 0x00])
+        XCTAssertEqual(try command.decoder([0x83, 0x00]).resultCode, 0)
+    }
+
+    func testThresholdSettings() throws {
+        let basal = try CareLevo.infusionThreshold(maxVolume: false, value: 5.0)
+        XCTAssertEqual(basal.encode(), [0x17, 0x00, 0x05, 0x00])
+        XCTAssertEqual(try basal.decoder([0x77, 0x00, 0x00]).resultCode, 0)
+
+        let bolus = try CareLevo.infusionThreshold(maxVolume: true, value: 10.0)
+        XCTAssertEqual(bolus.encode(), [0x17, 0x01, 0x0A, 0x00])
+
+        let low = try CareLevo.noticeThreshold(type: 0, value: 30)
+        XCTAssertEqual(low.encode(), [0x15, 0x00, 0x1E])
+        XCTAssertEqual(try low.decoder([0x75, 0x00]).thresholdType, 0)
+
+        let expiry = try CareLevo.noticeThreshold(type: 1, value: 116)
+        XCTAssertEqual(expiry.encode(), [0x15, 0x01, 0x74])
+    }
+
+    func testAlarmEntriesAndClearType() throws {
+        var frame = [UInt8](repeating: 0, count: 15)
+        frame[0] = 0xA4
+        frame[1] = 0x01
+        frame[2] = 0x01
+        frame[13] = 0x01
+        let snapshot = try CareLevo.alarmSnapshot(tier: .critical).decoder(frame)
+        XCTAssertEqual(snapshot.activeEntries.count, 2)
+        XCTAssertEqual(snapshot.activeEntries[0].causeCode, 0x01)
+        XCTAssertEqual(snapshot.activeEntries[0].clearTypeByte, 0xA2)
+        XCTAssertTrue(snapshot.activeEntries[0].isClearable)
+    }
+
     func testDiscardAndBuzzer() throws {
         XCTAssertEqual(CareLevo.discardPatch().encode(), [0x36])
         XCTAssertEqual(try CareLevo.discardPatch().decoder([0x96, 0x00]).resultCode, 0)

@@ -19,6 +19,20 @@ struct PatchRecord: Codable, Equatable {
     }
 }
 
+struct PumpSettings: Codable, Equatable {
+    var lowInsulinNotice: Int = 30
+    var expiryHours: Int = 116
+    var maxBasal: Double = 15.0
+    var maxBolus: Double = 25.0
+    var buzzer: Bool = true
+}
+
+struct AlarmItem: Identifiable, Equatable {
+    let id: String
+    let title: String
+    let entry: ActiveAlarmEntry
+}
+
 @MainActor
 final class PumpSession: ObservableObject {
 
@@ -28,7 +42,8 @@ final class PumpSession: ObservableObject {
 
     @Published private(set) var patch: PatchRecord?
     @Published private(set) var infusion: InfusionInfoResponse?
-    @Published private(set) var alarmTitles: [String] = []
+    @Published private(set) var alarms: [AlarmItem] = []
+    var alarmTitles: [String] { alarms.map(\.title) }
     @Published private(set) var safetyProgressSeconds: Int?
     @Published private(set) var isBusy = false
     @Published private(set) var logLines: [String] = []
@@ -122,11 +137,11 @@ final class PumpSession: ObservableObject {
             guard alarm.isSuccess else { throw ProtocolError.invalidValue("告警模式设置失败 \(alarm.resultCode)") }
 
             let threshold = try CareLevo.thresholdSetup(
-                insulinRemains: 30,
-                expiryHours: 116,
-                maxBasal: 15.0,
-                maxBolus: 25.0,
-                buzzer: true
+                insulinRemains: self.settings.lowInsulinNotice,
+                expiryHours: self.settings.expiryHours,
+                maxBasal: self.settings.maxBasal,
+                maxBolus: self.settings.maxBolus,
+                buzzer: self.settings.buzzer
             )
             let thresholdResult = try await self.request(threshold, timeout: 10)
             guard thresholdResult.isSuccess else { throw ProtocolError.invalidValue("阈值设置失败 \(thresholdResult.resultCode)") }
@@ -313,13 +328,16 @@ final class PumpSession: ObservableObject {
             log("状态读取失败：\(short(error))")
         }
 
-        var titles: [String] = []
+        var items: [AlarmItem] = []
         for tier in AlarmTier.allCases {
             if let snapshot = try? await request(CareLevo.alarmSnapshot(tier: tier), timeout: 10) {
-                titles += snapshot.flags.activeTitles
+                for entry in snapshot.activeEntries {
+                    items.append(AlarmItem(id: entry.id, title: Self.title(for: entry.key), entry: entry))
+                }
             }
         }
-        alarmTitles = Array(Set(titles)).sorted()
+        var seen = Set<String>()
+        alarms = items.filter { seen.insert($0.id).inserted }
     }
 
     func suspend(minutes: Int) async {
@@ -342,12 +360,116 @@ final class PumpSession: ObservableObject {
         }
     }
 
-    func clearAlarm() async {
-        guard !alarmTitles.isEmpty else { return }
+    func clearAlarm(_ item: AlarmItem) async {
         await run("清除报警") {
-            let result = try await self.request(try CareLevo.alarmClear(alarmType: 0x02, cause: 0x01), timeout: 10)
+            guard item.entry.isClearable else {
+                throw ProtocolError.invalidValue("这类告警不能手动清除，等条件解除后会自动消失")
+            }
+            let result = try await self.request(
+                try CareLevo.alarmClear(alarmType: item.entry.clearTypeByte, cause: item.entry.causeCode),
+                timeout: 10
+            )
             guard result.resultCode == 0 else { throw ProtocolError.invalidValue("清除失败 \(result.resultCode)") }
-            self.log("报警已清除")
+            self.log("已清除：\(item.title)")
+            await self.refresh()
+        }
+    }
+
+    // MARK: Settings & clock
+
+    func applySettings(_ newValue: PumpSettings) async {
+        await run("下发设置") {
+            let basal = try CareLevo.infusionThreshold(maxVolume: false, value: newValue.maxBasal)
+            let basalResult = try await self.request(basal, timeout: 10)
+            guard basalResult.resultCode == 0 else {
+                throw ProtocolError.invalidValue("基础率上限被拒绝 \(basalResult.resultCode)")
+            }
+
+            let bolus = try CareLevo.infusionThreshold(maxVolume: true, value: newValue.maxBolus)
+            let bolusResult = try await self.request(bolus, timeout: 10)
+            guard bolusResult.resultCode == 0 else {
+                throw ProtocolError.invalidValue("大剂量上限被拒绝 \(bolusResult.resultCode)")
+            }
+
+            let low = try CareLevo.noticeThreshold(type: 0, value: newValue.lowInsulinNotice)
+            _ = try await self.request(low, timeout: 10)
+
+            let expiry = try CareLevo.noticeThreshold(type: 1, value: newValue.expiryHours)
+            _ = try await self.request(expiry, timeout: 10)
+
+            let buzzer = CareLevo.buzzer(use: newValue.buzzer)
+            let buzzerResult = try await self.request(buzzer, timeout: 10)
+            guard buzzerResult.isSuccess else {
+                throw ProtocolError.invalidValue("蜂鸣器设置被拒绝 \(buzzerResult.resultCode)")
+            }
+
+            self.settings = newValue
+            Self.saveSettings(newValue)
+            self.lastActionMessage = "设置已写入贴片"
+            self.log("设置已更新")
+        }
+    }
+
+    func syncTime() async {
+        guard let patch else { return }
+        await run("同步时间") {
+            let command = try CareLevo.setTime(subId: 1, volume: patch.fillUnits, aidMode: 0, date: Date())
+            let result = try await self.request(command, timeout: 10)
+            guard result.isSuccess else {
+                throw ProtocolError.invalidValue("校时被拒绝 \(result.resultCode)")
+            }
+            self.lastActionMessage = "贴片时间已同步"
+            self.log("贴片时间已同步")
+        }
+    }
+
+    // MARK: Extended bolus
+
+    func deliverExtendedBolus(immediate: Double, extendedUnits: Double, minutes: Int) async {
+        await run("双波大剂量") {
+            guard minutes > 0 else {
+                throw ProtocolError.invalidValue("时长必须大于 0")
+            }
+            let hours = Double(minutes) / 60.0
+            let rate = extendedUnits / hours
+            let command = try CareLevo.extendedBolus(
+                immediateDose: immediate,
+                extendedRate: rate,
+                durationMinutes: minutes
+            )
+            let result = try await self.request(command, timeout: 20)
+            guard result.resultCode == 0 else {
+                throw ProtocolError.invalidValue("双波大剂量被拒绝 \(result.resultCode)")
+            }
+            let m = result.expectedTimeSeconds / 60
+            let s = result.expectedTimeSeconds % 60
+            self.lastActionMessage = "双波已下达：即刻 \(String(format: "%.2f", immediate)) U + 延长 \(String(format: "%.2f", extendedUnits)) U / \(minutes) 分钟（\(String(format: "%.2f", rate)) U/h），预计 \(m) 分 \(s) 秒"
+            self.log(self.lastActionMessage ?? "双波已下达")
+            await self.refresh()
+        }
+    }
+
+    func cancelExtendedBolus() async {
+        await run("取消双波延长") {
+            let result = try await self.request(CareLevo.cancelExtendedBolus(), timeout: 10)
+            guard result.resultCode == 0 else {
+                throw ProtocolError.invalidValue("取消失败 \(result.resultCode)")
+            }
+            self.lastActionMessage = "双波延长已取消，已输注 \(String(format: "%.2f", result.infusedAmount)) U"
+            self.log(self.lastActionMessage ?? "双波已取消")
+            await self.refresh()
+        }
+    }
+
+    func startTempBasalPercent(percent: Double, minutes: Int) async {
+        await run("百分比临时基础率") {
+            let command = try CareLevo.tempBasalPercent(percent: percent, durationMinutes: minutes)
+            let result = try await self.request(command, timeout: 10)
+            guard result.isSuccess else {
+                throw ProtocolError.invalidValue("临时基础率被拒绝 \(result.resultCode)")
+            }
+            self.lastActionMessage = "临时基础率 \(String(format: "%.0f", percent))%，持续 \(minutes) 分钟"
+            self.log(self.lastActionMessage ?? "百分比临时基础率已开始")
             await self.refresh()
         }
     }
@@ -362,7 +484,7 @@ final class PumpSession: ObservableObject {
             }
             self.patch = nil
             self.infusion = nil
-            self.alarmTitles = []
+            self.alarms = []
             Self.savePatch(nil)
             self.bluetooth.disconnect()
             self.log("贴片已废弃")
@@ -429,6 +551,39 @@ final class PumpSession: ObservableObject {
     private static func loadPatch() -> PatchRecord? {
         guard let data = UserDefaults.standard.data(forKey: "carelevo.patch.record") else { return nil }
         return try? JSONDecoder().decode(PatchRecord.self, from: data)
+    }
+
+    private static func title(for key: String) -> String {
+        switch key {
+        case "outOfInsulin": return "胰岛素耗尽"
+        case "operatingLifeExpired": return "使用期限已到"
+        case "lowBattery": return "电量低"
+        case "outOfRangeTemperature": return "温度超出范围"
+        case "autoOff": return "自动停止"
+        case "unconnectedBLE": return "蓝牙未连接"
+        case "patchAppIncomplete": return "激活未完成"
+        case "startInsulin": return "请恢复输注"
+        case "selfDiagnosisFailed": return "自检失败"
+        case "patchExpired": return "贴片已过期"
+        case "patchError": return "贴片故障"
+        case "occlusionDetected": return "堵管"
+        case "userForcedTermination": return "已强制终止"
+        default: return key
+        }
+    }
+
+    private static func loadSettings() -> PumpSettings {
+        guard let data = UserDefaults.standard.data(forKey: "carelevo.settings"),
+              let settings = try? JSONDecoder().decode(PumpSettings.self, from: data) else {
+            return PumpSettings()
+        }
+        return settings
+    }
+
+    private static func saveSettings(_ settings: PumpSettings) {
+        if let data = try? JSONEncoder().encode(settings) {
+            UserDefaults.standard.set(data, forKey: "carelevo.settings")
+        }
     }
 
     private static func savePatch(_ record: PatchRecord?) {

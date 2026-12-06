@@ -9,6 +9,8 @@ struct ContentView: View {
     @State private var showBolus = false
     @State private var showTempBasal = false
     @State private var showBasalProfile = false
+    @State private var showSettings = false
+    @State private var showAlarms = false
     @State private var confirmDiscard = false
 
     var body: some View {
@@ -31,6 +33,14 @@ struct ContentView: View {
             .background(Color(.systemGroupedBackground))
             .navigationTitle("CareLevo")
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        showSettings = true
+                    } label: {
+                        Image(systemName: "gearshape")
+                    }
+                    .accessibilityLabel("设置")
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
                         showLog = true
@@ -54,6 +64,12 @@ struct ContentView: View {
             }
             .sheet(isPresented: $showBasalProfile) {
                 BasalProfileSheet(session: session)
+            }
+            .sheet(isPresented: $showSettings) {
+                SettingsSheet(session: session)
+            }
+            .sheet(isPresented: $showAlarms) {
+                AlarmsSheet(session: session)
             }
             .confirmationDialog("废弃这片贴片？", isPresented: $confirmDiscard, titleVisibility: .visible) {
                 Button("废弃贴片", role: .destructive) {
@@ -264,11 +280,11 @@ struct ContentView: View {
                 .disabled(session.isBusy || !session.bluetooth.isConnected)
             }
 
-            if !session.alarmTitles.isEmpty {
+            if !session.alarms.isEmpty {
                 Button {
-                    Task { await session.clearAlarm() }
+                    showAlarms = true
                 } label: {
-                    Label("清除报警", systemImage: "bell.slash")
+                    Label("查看报警（\(session.alarms.count)）", systemImage: "bell.slash")
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.bordered)
@@ -662,6 +678,9 @@ struct BolusSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var units = 1.00
+    @State private var dualWave = false
+    @State private var extendedUnits = 2.00
+    @State private var durationMinutes = 120
     @State private var confirm = false
 
     var body: some View {
@@ -680,6 +699,31 @@ struct BolusSheet: View {
                     Text("贴片激活时写入的单次上限是 25 U；超过会被拒绝。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                    Toggle("双波（即刻 + 延长）", isOn: $dualWave)
+
+                    if dualWave {
+                        Stepper(value: $extendedUnits, in: 0.05...25.0, step: 0.05) {
+                            HStack {
+                                Text("延长总量")
+                                Spacer()
+                                Text(String(format: "%.2f U", extendedUnits))
+                                    .monospacedDigit()
+                                    .foregroundStyle(.teal)
+                            }
+                        }
+                        Stepper(value: $durationMinutes, in: 30...480, step: 30) {
+                            HStack {
+                                Text("延长时长")
+                                Spacer()
+                                Text("\(durationMinutes / 60) 小时 \(durationMinutes % 60) 分")
+                                    .monospacedDigit()
+                                    .foregroundStyle(.teal)
+                            }
+                        }
+                        Text("延长速率 = 总量 ÷ 时长；协议按 U/h 下发，四舍五入到 0.01。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
 
                 Section {
@@ -692,9 +736,15 @@ struct BolusSheet: View {
                     .disabled(session.isBusy || !session.bluetooth.isConnected)
 
                     Button(role: .destructive) {
-                        Task { await session.cancelBolus() }
+                        Task {
+                            if dualWave {
+                                await session.cancelExtendedBolus()
+                            } else {
+                                await session.cancelBolus()
+                            }
+                        }
                     } label: {
-                        Label("取消正在进行的输注", systemImage: "stop.fill")
+                        Label(dualWave ? "取消双波延长段" : "取消正在进行的输注", systemImage: "stop.fill")
                             .frame(maxWidth: .infinity)
                     }
                     .disabled(session.isBusy || !session.bluetooth.isConnected)
@@ -715,12 +765,24 @@ struct BolusSheet: View {
                 }
             }
             .confirmationDialog(
-                "确认输注 \(String(format: "%.2f", units)) U？",
+                dualWave
+                    ? "确认双波 \(String(format: "%.2f", units)) U + 延长 \(String(format: "%.2f", extendedUnits)) U？"
+                    : "确认输注 \(String(format: "%.2f", units)) U？",
                 isPresented: $confirm,
                 titleVisibility: .visible
             ) {
                 Button("确认输注") {
-                    Task { await session.deliverBolus(units: units) }
+                    Task {
+                        if dualWave {
+                            await session.deliverExtendedBolus(
+                                immediate: units,
+                                extendedUnits: extendedUnits,
+                                minutes: durationMinutes
+                            )
+                        } else {
+                            await session.deliverBolus(units: units)
+                        }
+                    }
                 }
                 Button("取消", role: .cancel) {}
             } message: {
@@ -737,6 +799,8 @@ struct TempBasalSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var rate = 1.00
+    @State private var usePercent = false
+    @State private var percent = 100.0
     @State private var minutes = 120
     @State private var confirm = false
 
@@ -744,13 +808,26 @@ struct TempBasalSheet: View {
         NavigationStack {
             Form {
                 Section("参数") {
-                    Stepper(value: $rate, in: 0.05...15.0, step: 0.05) {
+                    Toggle("按方案百分比", isOn: $usePercent)
+                    if usePercent {
+                        Stepper(value: $percent, in: 0...200, step: 5) {
+                            HStack {
+                                Text("百分比")
+                                Spacer()
+                                Text(String(format: "%.0f%%", percent))
+                                    .monospacedDigit()
+                                    .foregroundStyle(.teal)
+                            }
+                        }
+                    } else {
+                        Stepper(value: $rate, in: 0.05...15.0, step: 0.05) {
                         HStack {
                             Text("速率")
                             Spacer()
                             Text(String(format: "%.2f U/h", rate))
                                 .monospacedDigit()
                                 .foregroundStyle(.teal)
+                        }
                         }
                     }
                     Stepper(value: $minutes, in: 30...1440, step: 30) {
@@ -762,7 +839,9 @@ struct TempBasalSheet: View {
                                 .foregroundStyle(.teal)
                         }
                     }
-                    Text("按绝对速率下发，不是百分比；到时贴片会自动回到方案基础率。")
+                    Text(usePercent
+                         ? "按当前方案基础率的百分比下发（100% = 原方案），到时自动回到方案基础率。"
+                         : "按绝对速率下发，不是百分比；到时贴片会自动回到方案基础率。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -800,12 +879,20 @@ struct TempBasalSheet: View {
                 }
             }
             .confirmationDialog(
-                "确认 \(String(format: "%.2f", rate)) U/h 持续 \(minutes) 分钟？",
+                usePercent
+                    ? "确认 \(String(format: "%.0f%%", percent)) 持续 \(minutes) 分钟？"
+                    : "确认 \(String(format: "%.2f", rate)) U/h 持续 \(minutes) 分钟？",
                 isPresented: $confirm,
                 titleVisibility: .visible
             ) {
                 Button("确认下发") {
-                    Task { await session.startTempBasal(rate: rate, minutes: minutes) }
+                    Task {
+                        if usePercent {
+                            await session.startTempBasalPercent(percent: percent, minutes: minutes)
+                        } else {
+                            await session.startTempBasal(rate: rate, minutes: minutes)
+                        }
+                    }
                 }
                 Button("取消", role: .cancel) {}
             }
@@ -888,6 +975,206 @@ struct BasalProfileSheet: View {
             } message: {
                 Text("这会重写贴片当前的整套基础率，低血糖风险请自行评估。")
             }
+        }
+    }
+}
+
+// MARK: - Settings
+
+struct SettingsSheet: View {
+    @ObservedObject var session: PumpSession
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var maxBasal = 15.0
+    @State private var maxBolus = 25.0
+    @State private var lowInsulin = 30
+    @State private var expiryHours = 116
+    @State private var buzzer = true
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("贴片限额") {
+                    Stepper(value: $maxBasal, in: 0.05...15.0, step: 0.05) {
+                        HStack {
+                            Text("基础率上限")
+                            Spacer()
+                            Text(String(format: "%.2f U/h", maxBasal))
+                                .monospacedDigit()
+                                .foregroundStyle(.teal)
+                        }
+                    }
+                    Stepper(value: $maxBolus, in: 0.05...25.0, step: 0.05) {
+                        HStack {
+                            Text("单次大剂量上限")
+                            Spacer()
+                            Text(String(format: "%.2f U", maxBolus))
+                                .monospacedDigit()
+                                .foregroundStyle(.teal)
+                        }
+                    }
+                    Text("这两个值同时决定贴片会拒绝多大的基础率与大剂量，下发前请按医嘱核对。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Section("提醒") {
+                    Stepper(value: $lowInsulin, in: 20...50, step: 1) {
+                        HStack {
+                            Text("低胰岛素提醒")
+                            Spacer()
+                            Text("\(lowInsulin) U")
+                                .monospacedDigit()
+                                .foregroundStyle(.teal)
+                        }
+                    }
+                    Stepper(value: $expiryHours, in: 24...167, step: 4) {
+                        HStack {
+                            Text("到期提醒")
+                            Spacer()
+                            Text("\(expiryHours) 小时")
+                                .monospacedDigit()
+                                .foregroundStyle(.teal)
+                        }
+                    }
+                    Toggle("蜂鸣器提醒", isOn: $buzzer)
+                }
+
+                Section("通道") {
+                    Button {
+                        Task { await session.syncTime() }
+                    } label: {
+                        Label("同步贴片时间", systemImage: "clock")
+                    }
+                    .disabled(session.isBusy || !session.bluetooth.isConnected)
+                    Text("跨时区、夏令时或贴片时间漂移时用这里校准；激活配对时已经校过一次。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Section {
+                    Button {
+                        Task {
+                            await session.applySettings(PumpSettings(
+                                lowInsulinNotice: lowInsulin,
+                                expiryHours: expiryHours,
+                                maxBasal: maxBasal,
+                                maxBolus: maxBolus,
+                                buzzer: buzzer
+                            ))
+                        }
+                    } label: {
+                        Label("写入贴片", systemImage: "arrow.up.circle")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .disabled(session.isBusy || !session.bluetooth.isConnected)
+                }
+
+                if let message = session.lastActionMessage {
+                    Section { Text(message).font(.footnote) }
+                }
+                if let error = session.lastError {
+                    Section { Text(error).font(.footnote).foregroundStyle(.red) }
+                }
+            }
+            .navigationTitle("贴片设置")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("关闭") { dismiss() }
+                }
+            }
+            .onAppear {
+                let settings = session.settings
+                maxBasal = settings.maxBasal
+                maxBolus = settings.maxBolus
+                lowInsulin = settings.lowInsulinNotice
+                expiryHours = settings.expiryHours
+                buzzer = settings.buzzer
+            }
+        }
+    }
+}
+
+// MARK: - Alarms
+
+struct AlarmsSheet: View {
+    @ObservedObject var session: PumpSession
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if session.alarms.isEmpty {
+                    Text("当前没有活动报警")
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(session.alarms) { item in
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Text(item.title)
+                                    .font(.subheadline.weight(.medium))
+                                Spacer()
+                                Text(tierLabel(item.entry.tier))
+                                    .font(.caption2)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(tint(item.entry.tier).opacity(0.15), in: Capsule())
+                                    .foregroundStyle(tint(item.entry.tier))
+                            }
+                            HStack {
+                                Text(item.entry.isClearable ? "可手动清除" : "条件解除后自动消失")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                if item.entry.isClearable {
+                                    Button("清除") {
+                                        Task { await session.clearAlarm(item) }
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .disabled(session.isBusy)
+                                }
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    }
+                }
+
+                if let error = session.lastError {
+                    Section { Text(error).font(.footnote).foregroundStyle(.red) }
+                }
+            }
+            .navigationTitle("活动报警")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        Task { await session.refresh() }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .disabled(session.isBusy || !session.bluetooth.isConnected)
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("关闭") { dismiss() }
+                }
+            }
+        }
+    }
+
+    private func tierLabel(_ tier: AlarmTier) -> String {
+        switch tier {
+        case .critical: return "严重"
+        case .advisory: return "提醒"
+        case .notification: return "通知"
+        }
+    }
+
+    private func tint(_ tier: AlarmTier) -> Color {
+        switch tier {
+        case .critical: return .red
+        case .advisory: return .orange
+        case .notification: return .blue
         }
     }
 }
