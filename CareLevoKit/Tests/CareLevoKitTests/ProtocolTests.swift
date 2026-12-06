@@ -209,6 +209,48 @@ final class ProtocolTests: XCTestCase {
         XCTAssertEqual(command.expectedOpcode, 0x7B)
     }
 
+
+    // MARK: Bolus & temp basal
+
+    func testImmediateBolusEncodingAndCorrelation() throws {
+        let command = try CareLevo.immediateBolus(actionId: 42, volume: 2.5)
+        XCTAssertEqual(command.encode(), [0x24, 0x2A, 0x02, 0x32])
+
+        var response: [UInt8] = [0x84, 0x2A, 0x00]
+        response += [0x02, 0x1C]       // 2 min 28 s
+        response += [0x01, 0x2C, 0x32] // 300.50 U left
+        let decoded = try command.decoder(response)
+        XCTAssertEqual(decoded.actionId, 42)
+        XCTAssertEqual(decoded.resultCode, 0)
+        XCTAssertEqual(decoded.expectedCompletionSeconds, 148)
+        XCTAssertEqual(decoded.remainingReservoirUnits, 300.50)
+
+        var stale = response
+        stale[1] = 0x2B
+        XCTAssertThrowsError(try command.decoder(stale))
+    }
+
+    func testBolusCancelDecode() throws {
+        let command = CareLevo.cancelBolus()
+        XCTAssertEqual(command.encode(), [0x2C])
+        let decoded = try command.decoder([0x8C, 0x00, 0x01, 0x2C])
+        XCTAssertEqual(decoded.resultCode, 0)
+        XCTAssertEqual(decoded.infusedAmount, 1.44)
+    }
+
+    func testTempBasalEncoding() throws {
+        let command = try CareLevo.tempBasal(rate: 1.5, durationMinutes: 90)
+        XCTAssertEqual(command.encode(), [0x23, 0x01, 0x32, 0x01, 0x1E, 0x00])
+        XCTAssertEqual(try command.decoder([0x83, 0x00]).resultCode, 0)
+    }
+
+    func testTempBasalCancelAndPriming() throws {
+        XCTAssertEqual(CareLevo.cancelTempBasal().encode(), [0x2D])
+        XCTAssertEqual(try CareLevo.cancelTempBasal().decoder([0x8D, 0x03]).resultCode, 3)
+        XCTAssertEqual(CareLevo.additionalPriming().encode(), [0x1D])
+        XCTAssertEqual(try CareLevo.additionalPriming().decoder([0x7D, 0x00]).resultCode, 0)
+    }
+
     func testDiscardAndBuzzer() throws {
         XCTAssertEqual(CareLevo.discardPatch().encode(), [0x36])
         XCTAssertEqual(try CareLevo.discardPatch().decoder([0x96, 0x00]).resultCode, 0)

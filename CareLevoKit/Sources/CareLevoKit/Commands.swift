@@ -195,6 +195,18 @@ public struct PumpResumeResponse: Equatable {
     public let subId: UInt8
 }
 
+public struct ImmediateBolusResponse: Equatable {
+    public let actionId: UInt8
+    public let resultCode: UInt8
+    public let expectedCompletionSeconds: Int
+    public let remainingReservoirUnits: Double
+}
+
+public struct BolusCancelResponse: Equatable {
+    public let resultCode: UInt8
+    public let infusedAmount: Double
+}
+
 // MARK: - Commands
 
 public enum CareLevo {
@@ -481,6 +493,93 @@ public enum CareLevo {
     /// 0x18 → 0x78. Buzzer reminder on/off.
     public static func buzzer(use: Bool) -> Command<SimpleResultResponse> {
         simple(request: 0x18, response: 0x78, body: [0x18, use ? 0x01 : 0x00])
+    }
+
+    // MARK: Bolus
+
+    /// 0x24 → 0x84. Immediate bolus; the pump echoes `actionId` so a stale answer is rejected.
+    public static func immediateBolus(actionId: UInt8, volume: Double) throws -> Command<ImmediateBolusResponse> {
+        guard actionId > 0 else {
+            throw ProtocolError.invalidValue("actionId must be 1...255")
+        }
+        guard volume > 0, volume <= 25.0 else {
+            throw ProtocolError.invalidValue("bolus volume out of 0...25 U")
+        }
+        let encoded = try encodeUnitCenti(volume)
+        return Command(
+            requestOpcode: 0x24,
+            expectedOpcode: 0x84,
+            payload: [0x24, actionId, encoded[0], encoded[1]]
+        ) { payload in
+            guard payload.count >= 8 else {
+                throw ProtocolError.truncated(expected: 8, actual: payload.count)
+            }
+            guard payload[0] == 0x84 else {
+                throw ProtocolError.unexpectedOpcode(expected: 0x84, actual: payload[0])
+            }
+            guard payload[1] == actionId else {
+                throw ProtocolError.invalidValue("bolus response actionId \(payload[1]) != \(actionId)")
+            }
+            func u(_ i: Int) -> Int { Int(payload[i]) }
+            return ImmediateBolusResponse(
+                actionId: payload[1],
+                resultCode: payload[2],
+                expectedCompletionSeconds: u(3) * 60 + u(4),
+                remainingReservoirUnits: Double(u(5) * 100 + u(6)) + Double(u(7)) / 100.0
+            )
+        }
+    }
+
+    /// 0x2C → 0x8C. Cancels a running immediate bolus.
+    public static func cancelBolus() -> Command<BolusCancelResponse> {
+        Command(
+            requestOpcode: 0x2C,
+            expectedOpcode: 0x8C,
+            payload: [0x2C]
+        ) { payload in
+            guard payload.count >= 4 else {
+                throw ProtocolError.truncated(expected: 4, actual: payload.count)
+            }
+            guard payload[0] == 0x8C else {
+                throw ProtocolError.unexpectedOpcode(expected: 0x8C, actual: payload[0])
+            }
+            return BolusCancelResponse(
+                resultCode: payload[1],
+                infusedAmount: Double(payload[2]) + Double(payload[3]) / 100.0
+            )
+        }
+    }
+
+    // MARK: Temp basal
+
+    /// 0x23 → 0x83. Absolute temp basal; the byte-unit variant carries a trailing 0x00.
+    public static func tempBasal(rate: Double, durationMinutes: Int) throws -> Command<SimpleResultResponse> {
+        guard (0.05...15.0).contains(rate) else {
+            throw ProtocolError.invalidValue("temp basal rate out of 0.05...15 U/h")
+        }
+        guard (0...1440).contains(durationMinutes) else {
+            throw ProtocolError.invalidValue("temp basal duration out of 0...1440 min")
+        }
+        let encoded = try encodeUnitCenti(rate)
+        let hours = durationMinutes / 60
+        let minutes = durationMinutes % 60
+        return simple(
+            request: 0x23,
+            response: 0x83,
+            body: [0x23, encoded[0], encoded[1], UInt8(hours), UInt8(minutes), 0x00]
+        )
+    }
+
+    /// 0x2D → 0x8D. Cancels the running temp basal.
+    public static func cancelTempBasal() -> Command<SimpleResultResponse> {
+        simple(request: 0x2D, response: 0x8D, body: [0x2D])
+    }
+
+    // MARK: Priming retry
+
+    /// 0x1D → 0x7D. Extra priming pulse after a failed safety check.
+    public static func additionalPriming() -> Command<SimpleResultResponse> {
+        simple(request: 0x1D, response: 0x7D, body: [0x1D])
     }
 
     // MARK: Alarms

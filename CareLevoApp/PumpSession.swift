@@ -10,7 +10,13 @@ struct PatchRecord: Codable, Equatable {
     var model: String
     var fillUnits: Int
     var basalRate: Double
+    var basalRates: [Double]? = nil
     var activatedAt: Date
+
+    var hourlyRates: [Double] {
+        if let basalRates, basalRates.count == 24 { return basalRates }
+        return Array(repeating: basalRate, count: 24)
+    }
 }
 
 @MainActor
@@ -26,6 +32,7 @@ final class PumpSession: ObservableObject {
     @Published private(set) var safetyProgressSeconds: Int?
     @Published private(set) var isBusy = false
     @Published private(set) var logLines: [String] = []
+    @Published private(set) var lastActionMessage: String?
     @Published var lastError: String?
 
 
@@ -179,9 +186,10 @@ final class PumpSession: ObservableObject {
             // The patch starts delivery ten seconds after the insertion report.
             try? await Task.sleep(nanoseconds: 10_000_000_000)
 
-            try await self.programBasal(rate: basalRate)
+            try await self.programBasal(rates: Array(repeating: basalRate, count: 24), update: false)
             if var record = self.patch {
                 record.basalRate = basalRate
+                record.basalRates = Array(repeating: basalRate, count: 24)
                 record.activatedAt = Date()
                 self.patch = record
                 Self.savePatch(record)
@@ -191,20 +199,105 @@ final class PumpSession: ObservableObject {
         }
     }
 
-    /// Initial program (three writes, eight hourly rates each, 24 identical segments).
-    func programBasal(rate: Double) async throws {
-        guard (0.05...15.0).contains(rate) else {
-            throw ProtocolError.invalidValue("基础率超出 0.05...15 U/h")
+    /// Initial program (0x13) or a full-day update (0x21): three writes, eight hourly rates each.
+    private func programBasal(rates: [Double], update: Bool) async throws {
+        guard rates.count == 24, rates.allSatisfy({ (0.05...15.0).contains($0) }) else {
+            throw ProtocolError.invalidValue("基础率必须是 24 段，且每段在 0.05...15 U/h")
         }
-        let segments = Array(repeating: rate, count: 24)
         for seq in 0..<3 {
-            let chunk = Array(segments[(seq * 8)..<(seq * 8 + 8)])
-            let command = try CareLevo.basalProgram(update: false, seqNo: UInt8(seq), speeds: chunk)
+            let chunk = Array(rates[(seq * 8)..<(seq * 8 + 8)])
+            let command = try CareLevo.basalProgram(update: update, seqNo: UInt8(seq), speeds: chunk)
             let result = try await request(command, timeout: 10)
             guard result.isSuccess else {
                 throw ProtocolError.invalidValue("基础率第 \(seq) 段被拒绝，result=\(result.resultCode)")
             }
             self.log("基础率程序 \(seq + 1)/3 写入成功")
+        }
+    }
+
+    /// Rewrites the whole day (0x21 update). Refreshes the stored profile on success.
+    func applyBasalProfile(rates: [Double]) async {
+        await run("下发基础率方案") {
+            try await self.programBasal(rates: rates, update: true)
+            if var record = self.patch {
+                record.basalRates = rates
+                record.basalRate = rates.first ?? record.basalRate
+                self.patch = record
+                Self.savePatch(record)
+            }
+            self.lastActionMessage = "24 段基础率已下发"
+            self.log("基础率方案已更新")
+        }
+    }
+
+    // MARK: Bolus & temp basal
+
+    func deliverBolus(units: Double) async {
+        await run("大剂量") {
+            let actionId = UInt8.random(in: 1...255)
+            let command = try CareLevo.immediateBolus(actionId: actionId, volume: units)
+            let result = try await self.request(command, timeout: 20)
+            guard result.resultCode == 0 else {
+                throw ProtocolError.invalidValue("大剂量被拒绝，result=\(result.resultCode)")
+            }
+            let minutes = result.expectedCompletionSeconds / 60
+            let seconds = result.expectedCompletionSeconds % 60
+            self.lastActionMessage = "已下达 \(String(format: "%.2f", units)) U，预计 \(minutes) 分 \(seconds) 秒，剩余 \(String(format: "%.2f", result.remainingReservoirUnits)) U"
+            self.log(self.lastActionMessage ?? "大剂量已下达")
+            await self.refresh()
+        }
+    }
+
+    func cancelBolus() async {
+        await run("取消大剂量") {
+            let result = try await self.request(CareLevo.cancelBolus(), timeout: 10)
+            guard result.resultCode == 0 else {
+                throw ProtocolError.invalidValue("取消失败，result=\(result.resultCode)")
+            }
+            self.lastActionMessage = "大剂量已取消，取消前已输注 \(String(format: "%.2f", result.infusedAmount)) U"
+            self.log(self.lastActionMessage ?? "大剂量已取消")
+            await self.refresh()
+        }
+    }
+
+    func startTempBasal(rate: Double, minutes: Int) async {
+        await run("临时基础率") {
+            let command = try CareLevo.tempBasal(rate: rate, durationMinutes: minutes)
+            let result = try await self.request(command, timeout: 10)
+            guard result.isSuccess else {
+                throw ProtocolError.invalidValue("临时基础率被拒绝，result=\(result.resultCode)")
+            }
+            self.lastActionMessage = "临时基础率 \(String(format: "%.2f", rate)) U/h，持续 \(minutes) 分钟"
+            self.log(self.lastActionMessage ?? "临时基础率已开始")
+            await self.refresh()
+        }
+    }
+
+    func cancelTempBasal() async {
+        await run("取消临时基础率") {
+            let result = try await self.request(CareLevo.cancelTempBasal(), timeout: 10)
+            guard result.isSuccess else {
+                throw ProtocolError.invalidValue("取消失败，result=\(result.resultCode)")
+            }
+            self.lastActionMessage = "临时基础率已取消"
+            self.log("临时基础率已取消")
+            await self.refresh()
+        }
+    }
+
+    /// Extra priming pulse, then a fresh safety-check attempt.
+    func additionalPrimingAndRetry() async {
+        await run("追加排气") {
+            let result = try await self.request(CareLevo.additionalPriming(), timeout: 15)
+            guard result.isSuccess else {
+                throw ProtocolError.invalidValue("追加排气被拒绝，result=\(result.resultCode)")
+            }
+            self.log("追加排气已下达，等待 8 秒")
+            try? await Task.sleep(nanoseconds: 8_000_000_000)
+            self.lastActionMessage = "追加排气完成"
+        }
+        if lastError == nil {
+            await runSafetyCheck()
         }
     }
 
@@ -282,6 +375,7 @@ final class PumpSession: ObservableObject {
         guard !isBusy else { return }
         isBusy = true
         lastError = nil
+        lastActionMessage = nil
         log(label + "开始")
         defer { isBusy = false }
         do {

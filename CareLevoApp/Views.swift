@@ -6,6 +6,9 @@ struct ContentView: View {
     @StateObject private var session = PumpSession()
     @State private var showActivation = false
     @State private var showLog = false
+    @State private var showBolus = false
+    @State private var showTempBasal = false
+    @State private var showBasalProfile = false
     @State private var confirmDiscard = false
 
     var body: some View {
@@ -42,6 +45,15 @@ struct ContentView: View {
             }
             .sheet(isPresented: $showActivation) {
                 ActivationView(session: session)
+            }
+            .sheet(isPresented: $showBolus) {
+                BolusSheet(session: session)
+            }
+            .sheet(isPresented: $showTempBasal) {
+                TempBasalSheet(session: session)
+            }
+            .sheet(isPresented: $showBasalProfile) {
+                BasalProfileSheet(session: session)
             }
             .confirmationDialog("废弃这片贴片？", isPresented: $confirmDiscard, titleVisibility: .visible) {
                 Button("废弃贴片", role: .destructive) {
@@ -149,7 +161,7 @@ struct ContentView: View {
                 Text("基础率")
                     .foregroundStyle(.secondary)
                 Spacer()
-                Text(patch.basalRate > 0 ? String(format: "%.2f U/h", patch.basalRate) : "未设置")
+                Text(basalSummary(patch))
             }
             .font(.subheadline)
 
@@ -195,6 +207,35 @@ struct ContentView: View {
                 Task { await session.refresh() }
             } label: {
                 Label("刷新状态", systemImage: "arrow.clockwise")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.bordered)
+            .disabled(session.isBusy || !session.bluetooth.isConnected)
+
+            HStack(spacing: 12) {
+                Button {
+                    showBolus = true
+                } label: {
+                    Label("大剂量", systemImage: "syringe")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .disabled(session.isBusy || !session.bluetooth.isConnected)
+
+                Button {
+                    showTempBasal = true
+                } label: {
+                    Label("临时基础率", systemImage: "clock.arrow.circlepath")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .disabled(session.isBusy || !session.bluetooth.isConnected)
+            }
+
+            Button {
+                showBasalProfile = true
+            } label: {
+                Label("基础率方案（24 段）", systemImage: "chart.bar")
                     .frame(maxWidth: .infinity)
             }
             .buttonStyle(.bordered)
@@ -286,6 +327,15 @@ struct ContentView: View {
                 .monospacedDigit()
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func basalSummary(_ patch: PatchRecord) -> String {
+        let rates = patch.hourlyRates
+        guard let min = rates.min(), let max = rates.max() else { return "未设置" }
+        if max == min {
+            return String(format: "%.2f U/h", min)
+        }
+        return String(format: "%.2f–%.2f U/h（24 段）", min, max)
     }
 
     private func duration(minutes: Int) -> String {
@@ -543,6 +593,16 @@ struct ActivationView: View {
                         .font(.footnote)
                 }
             }
+            if session.lastError != nil {
+                Button("追加排气后重试自检") {
+                    Task {
+                        await session.additionalPrimingAndRetry()
+                        if session.lastError == nil { step = 3 }
+                    }
+                }
+                .buttonStyle(.bordered)
+                .disabled(session.isBusy)
+            }
         }
     }
 
@@ -591,6 +651,243 @@ struct ActivationView: View {
             .buttonStyle(.borderedProminent)
             .tint(.teal)
             .disabled(session.isBusy)
+        }
+    }
+}
+
+// MARK: - Bolus
+
+struct BolusSheet: View {
+    @ObservedObject var session: PumpSession
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var units = 1.00
+    @State private var confirm = false
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("剂量") {
+                    Stepper(value: $units, in: 0.05...25.0, step: 0.05) {
+                        HStack {
+                            Text("大剂量")
+                            Spacer()
+                            Text(String(format: "%.2f U", units))
+                                .monospacedDigit()
+                                .foregroundStyle(.teal)
+                        }
+                    }
+                    Text("贴片激活时写入的单次上限是 25 U；超过会被拒绝。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Section {
+                    Button {
+                        confirm = true
+                    } label: {
+                        Label("立即输注", systemImage: "syringe.fill")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .disabled(session.isBusy || !session.bluetooth.isConnected)
+
+                    Button(role: .destructive) {
+                        Task { await session.cancelBolus() }
+                    } label: {
+                        Label("取消正在进行的输注", systemImage: "stop.fill")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .disabled(session.isBusy || !session.bluetooth.isConnected)
+                }
+
+                if let message = session.lastActionMessage {
+                    Section { Text(message).font(.footnote) }
+                }
+                if let error = session.lastError {
+                    Section { Text(error).font(.footnote).foregroundStyle(.red) }
+                }
+            }
+            .navigationTitle("大剂量")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("关闭") { dismiss() }
+                }
+            }
+            .confirmationDialog(
+                "确认输注 \(String(format: "%.2f", units)) U？",
+                isPresented: $confirm,
+                titleVisibility: .visible
+            ) {
+                Button("确认输注") {
+                    Task { await session.deliverBolus(units: units) }
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("大剂量会立即开始输注，请在身体状态和血糖确认后再操作。")
+            }
+        }
+    }
+}
+
+// MARK: - Temp basal
+
+struct TempBasalSheet: View {
+    @ObservedObject var session: PumpSession
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var rate = 1.00
+    @State private var minutes = 120
+    @State private var confirm = false
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("参数") {
+                    Stepper(value: $rate, in: 0.05...15.0, step: 0.05) {
+                        HStack {
+                            Text("速率")
+                            Spacer()
+                            Text(String(format: "%.2f U/h", rate))
+                                .monospacedDigit()
+                                .foregroundStyle(.teal)
+                        }
+                    }
+                    Stepper(value: $minutes, in: 30...1440, step: 30) {
+                        HStack {
+                            Text("持续")
+                            Spacer()
+                            Text("\(minutes / 60) 小时 \(minutes % 60) 分")
+                                .monospacedDigit()
+                                .foregroundStyle(.teal)
+                        }
+                    }
+                    Text("按绝对速率下发，不是百分比；到时贴片会自动回到方案基础率。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Section {
+                    Button {
+                        confirm = true
+                    } label: {
+                        Label("开始临时基础率", systemImage: "clock.arrow.circlepath")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .disabled(session.isBusy || !session.bluetooth.isConnected)
+
+                    Button(role: .destructive) {
+                        Task { await session.cancelTempBasal() }
+                    } label: {
+                        Label("取消当前临时基础率", systemImage: "xmark.circle")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .disabled(session.isBusy || !session.bluetooth.isConnected)
+                }
+
+                if let message = session.lastActionMessage {
+                    Section { Text(message).font(.footnote) }
+                }
+                if let error = session.lastError {
+                    Section { Text(error).font(.footnote).foregroundStyle(.red) }
+                }
+            }
+            .navigationTitle("临时基础率")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("关闭") { dismiss() }
+                }
+            }
+            .confirmationDialog(
+                "确认 \(String(format: "%.2f", rate)) U/h 持续 \(minutes) 分钟？",
+                isPresented: $confirm,
+                titleVisibility: .visible
+            ) {
+                Button("确认下发") {
+                    Task { await session.startTempBasal(rate: rate, minutes: minutes) }
+                }
+                Button("取消", role: .cancel) {}
+            }
+        }
+    }
+}
+
+// MARK: - Basal profile
+
+struct BasalProfileSheet: View {
+    @ObservedObject var session: PumpSession
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var rates = Array(repeating: 0.50, count: 24)
+    @State private var confirm = false
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("24 段基础率（U/h）") {
+                    ForEach(0..<24, id: \.self) { hour in
+                        Stepper(value: $rates[hour], in: 0.05...15.0, step: 0.05) {
+                            HStack(spacing: 6) {
+                                Text(String(format: "%02d:00–%02d:00", hour, (hour + 1) % 24))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Text(String(format: "%.2f", rates[hour]))
+                                    .monospacedDigit()
+                                    .foregroundStyle(.teal)
+                            }
+                        }
+                    }
+                }
+
+                Section {
+                    Button("把第一段复制到全天") {
+                        rates = Array(repeating: rates[0], count: 24)
+                    }
+                    Text("下发会覆盖贴片里现有的一整天方案，三段写入必须全部成功；中途失败时贴片可能保留旧方案。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Section {
+                    Button {
+                        confirm = true
+                    } label: {
+                        Label("下发 24 段方案", systemImage: "arrow.up.circle")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .disabled(session.isBusy || !session.bluetooth.isConnected)
+                }
+
+                if let error = session.lastError {
+                    Section { Text(error).font(.footnote).foregroundStyle(.red) }
+                }
+            }
+            .navigationTitle("基础率方案")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("关闭") { dismiss() }
+                }
+            }
+            .onAppear {
+                if let patch = session.patch {
+                    rates = patch.hourlyRates
+                }
+            }
+            .confirmationDialog(
+                "确认下发 24 段基础率？",
+                isPresented: $confirm,
+                titleVisibility: .visible
+            ) {
+                Button("确认下发") {
+                    Task { await session.applyBasalProfile(rates: rates) }
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("这会重写贴片当前的整套基础率，低血糖风险请自行评估。")
+            }
         }
     }
 }
