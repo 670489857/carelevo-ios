@@ -1,0 +1,218 @@
+import XCTest
+@testable import CareLevoKit
+
+final class ProtocolTests: XCTestCase {
+
+    // MARK: Checksum
+
+    func testChecksumAccumulatesXOR() {
+        XCTAssertEqual(xorChecksum([0x01, 0x02, 0x04], key: 0), 0x07)
+        XCTAssertEqual(xorChecksum([0x01], key: 0x10), 0x11)
+        XCTAssertEqual(xorChecksum([], key: 5), 5)
+        XCTAssertEqual(xorChecksum([0xFF], key: 0), 0xFF)
+    }
+
+    func testHexParsing() throws {
+        XCTAssertEqual(try bytesFromHex("0x1B 64 00 FF"), [0x1B, 0x64, 0x00, 0xFF])
+        XCTAssertThrowsError(try bytesFromHex("ABC"))
+    }
+
+    // MARK: Unit encoding
+
+    func testUnitCentiRounding() throws {
+        XCTAssertEqual(try encodeUnitCenti(0.05), [0, 5])
+        XCTAssertEqual(try encodeUnitCenti(1.0), [1, 0])
+        XCTAssertEqual(try encodeUnitCenti(12.34), [12, 34])
+        XCTAssertEqual(try encodeUnitCenti(0.125), [0, 13])   // HALF_UP on two decimals
+        XCTAssertEqual(try encodeUnitCenti(15.0), [15, 0])
+    }
+
+    // MARK: MAC / auth
+
+    func testMacAddressDecode() throws {
+        let command = CareLevo.macAddress(key: 0x5A)
+        XCTAssertEqual(command.encode(), [0x3B, 0x5A])
+
+        let frame: [UInt8] = [0x9B, 0x94, 0xB2, 0x16, 0x1D, 0x2F, 0x6D, 0xAB]
+        let response = try command.decoder(frame)
+        XCTAssertEqual(response.macAddress, "94B2161D2F6D")
+        XCTAssertEqual(response.checkSum, "AB")
+        XCTAssertEqual(response.colonAddress, "94:b2:16:1d:2f:6d")
+    }
+
+    func testAppAuthEncodingAndResponse() throws {
+        let command = CareLevo.appAuth(key: 0x7F)
+        XCTAssertEqual(command.encode(), [0x4B, 0x7F])
+        XCTAssertEqual(try command.decoder([0xBB, 0x00]).resultCode, 0)
+        XCTAssertEqual(try command.decoder([0xBB, 0x03]).resultCode, 3)
+        XCTAssertThrowsError(try command.decoder([0xBA, 0x00]))
+    }
+
+    // MARK: Time
+
+    func testSetTimeEncodingUsesTwoDigitYearAndVolumeSplit() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "Asia/Shanghai")!
+        let date = calendar.date(from: DateComponents(
+            year: 2026, month: 12, day: 6, hour: 22, minute: 30, second: 5
+        ))!
+
+        let command = try CareLevo.setTime(subId: 1, volume: 250, aidMode: 0, date: date, timeZone: calendar.timeZone)
+        let body = command.encode()
+        XCTAssertEqual(Array(body.prefix(10)), [0x11, 0x01, 0x26, 0x0C, 0x06, 0x16, 0x1E, 0x05, 0x02, 0x32])
+        XCTAssertEqual(body[10], 0x00)
+        XCTAssertEqual(try command.decoder([0x71, 0x00]).resultCode, 0)
+    }
+
+    func testSetTimeForPatchInfoIsMultiCommand() throws {
+        let command = try CareLevo.setTimeForPatchInfo(volume: 300)
+        XCTAssertEqual(command.requestOpcode, 0x11)
+        XCTAssertEqual(command.expectedOpcodes, [0x93, 0x94])
+        XCTAssertEqual(command.encode()[0], 0x11)
+        XCTAssertEqual(command.encode()[1], 0x00)
+    }
+
+    // MARK: Patch info
+
+    func testPatchInfoDecode() throws {
+        // RPT1: opcode, result, 13 serial chars
+        let serial = Array("CL30026010001".utf8)
+        var rpt1: [UInt8] = [0x93, 0x00]
+        rpt1 += serial
+        XCTAssertEqual(rpt1.count, 15)
+
+        // RPT2: opcode, result, 4 firmware chars, bytes 6..10 unused, bytes 11..15 decimal model
+        var rpt2: [UInt8] = [0x94, 0x00]
+        rpt2 += Array("0102".utf8)          // firmware
+        rpt2 += [0x00, 0x00, 0x00, 0x00, 0x00] // bytes 6..10
+        rpt2 += [0x01, 0x02, 0x03, 0x04, 0x05] // decimal -> "12345"
+
+        let command = CareLevo.patchInfo()
+        let response = try command.decoder([0x93: rpt1, 0x94: rpt2])
+        XCTAssertEqual(response.serialNumber, "CL30026010001")
+        XCTAssertEqual(response.firmwareVersion, "0102")
+        XCTAssertEqual(response.modelName, "12345")
+        XCTAssertTrue(response.isValid)
+    }
+
+    // MARK: Safety check
+
+    func testSafetyCheckProgressAndTerminal() throws {
+        let command = CareLevo.safetyCheck()
+        XCTAssertEqual(command.encode(), [0x12])
+
+        let progress = try command.decoder([0x72, 0x04, 0x00, 0x32])
+        XCTAssertTrue(progress.isProgress)
+        XCTAssertEqual(progress.insulinVolume, 50)
+        XCTAssertEqual(progress.durationSeconds, 210)
+        XCTAssertFalse(command.isTerminal(progress))
+
+        let terminal = try command.decoder([0x72, 0x00, 0x00, 0x64, 0x02, 0x05])
+        XCTAssertTrue(terminal.isSuccess)
+        XCTAssertEqual(terminal.insulinVolume, 100)
+        XCTAssertEqual(terminal.durationSeconds, 125)
+        XCTAssertTrue(command.isTerminal(terminal))
+    }
+
+    // MARK: Infusion info
+
+    func testInfusionInfoDecode() throws {
+        var frame: [UInt8] = [0x91, 0x00]
+        frame += [0x03, 0x08]          // running 3 h 08 min
+        frame += [0x01, 0x2C, 0x32]    // 300.50 U remaining
+        frame += [0x0A, 0x05]          // basal total 10.05
+        frame += [0x02, 0x07]          // bolus total 2.07
+        frame += [0x01, 0x01]
+        frame += [0x00, 0x00]
+        frame += [0x00, 0x00]
+        frame += [0x00, 0x01, 0x2C]    // real infused time
+
+        let response = try CareLevo.infusionInfo().decoder(frame)
+        XCTAssertEqual(response.runningMinutes, 188)
+        XCTAssertEqual(response.insulinRemaining, 300.50)
+        XCTAssertEqual(response.infusedTotalBasal, 10.05)
+        XCTAssertEqual(response.infusedTotalBolus, 2.07)
+        XCTAssertTrue(response.isDelivering)
+    }
+
+    // MARK: Alarms
+
+    func testAlarmSnapshotMasksUnsupportedSlots() throws {
+        var frame = [UInt8](repeating: 0, count: 15)
+        frame[0] = 0xA4
+        frame[1] = 0x01
+        frame[2] = 0x01   // out of insulin (critical)
+        frame[5] = 0x01   // temperature — advisory only, must be masked on critical
+        frame[13] = 0x01  // occlusion (critical)
+
+        let response = try CareLevo.alarmSnapshot(tier: .critical).decoder(frame)
+        XCTAssertTrue(response.infusing)
+        XCTAssertTrue(response.flags.outOfInsulin)
+        XCTAssertFalse(response.flags.outOfRangeTemperature)
+        XCTAssertTrue(response.flags.occlusionDetected)
+    }
+
+    func testAlarmClearDecode() throws {
+        let command = try CareLevo.alarmClear(alarmType: 0x02, cause: 0x01)
+        XCTAssertEqual(command.encode(), [0x47, 0x02, 0x01])
+        let response = try command.decoder([0xA7, 0x00, 0x01, 0x00])
+        XCTAssertEqual(response.subId, 0)
+        XCTAssertEqual(response.cause, 1)
+        XCTAssertEqual(response.resultCode, 0)
+    }
+
+    // MARK: Basal / stop / resume
+
+    func testBasalProgramEncoding() throws {
+        let command = try CareLevo.basalProgram(update: false, seqNo: 0, speeds: [0.5, 0.75, 1.0])
+        XCTAssertEqual(command.requestOpcode, 0x13)
+        XCTAssertEqual(command.expectedOpcode, 0x73)
+        XCTAssertEqual(command.encode(), [0x13, 0x00, 0x00, 0x50, 0x00, 0x75, 0x01, 0x00])
+
+        let update = try CareLevo.basalProgram(update: true, seqNo: 2, speeds: [1.25])
+        XCTAssertEqual(update.requestOpcode, 0x21)
+        XCTAssertEqual(update.expectedOpcode, 0x81)
+        XCTAssertEqual(update.encode(), [0x21, 0x02, 0x01, 0x25])
+    }
+
+    func testPumpStopEncoding() throws {
+        let stop = try CareLevo.pumpStop(durationMinutes: 90)
+        XCTAssertEqual(stop.encode(), [0x26, 0x01, 0x1E, 0x00])
+        XCTAssertEqual(try stop.decoder([0x86, 0x00]).resultCode, 0)
+
+        let longStop = try CareLevo.pumpStop(durationMinutes: 359)
+        XCTAssertEqual(longStop.encode(), [0x26, 0x05, 0x3B, 0x00])
+    }
+
+    func testPumpResumeDecode() throws {
+        let resume = try CareLevo.pumpResume()
+        XCTAssertEqual(resume.encode(), [0x27, 0x01, 0x00])
+        let response = try resume.decoder([0x87, 0x00, 0x01])
+        XCTAssertEqual(response.resultCode, 0)
+        XCTAssertEqual(response.mode, 1)
+        XCTAssertEqual(response.subId, 0)
+    }
+
+    func testNeedleCommands() throws {
+        XCTAssertEqual(CareLevo.needleStatus().encode(), [0x1A, 0x00])
+        XCTAssertEqual(CareLevo.needleAck(success: true).encode(), [0x19, 0x00])
+        XCTAssertEqual(CareLevo.needleAck(success: false).encode(), [0x19, 0x01])
+        XCTAssertEqual(try CareLevo.needleStatus().decoder([0x79, 0x00]).resultCode, 0)
+    }
+
+    func testThresholdSetupLayout() throws {
+        let command = try CareLevo.thresholdSetup(
+            insulinRemains: 30, expiryHours: 116,
+            maxBasal: 15.0, maxBolus: 25.0, buzzer: false
+        )
+        XCTAssertEqual(command.encode(), [0x1B, 0x1E, 0x74, 0x0F, 0x00, 0x19, 0x00, 0x00])
+        XCTAssertEqual(command.expectedOpcode, 0x7B)
+    }
+
+    func testDiscardAndBuzzer() throws {
+        XCTAssertEqual(CareLevo.discardPatch().encode(), [0x36])
+        XCTAssertEqual(try CareLevo.discardPatch().decoder([0x96, 0x00]).resultCode, 0)
+        XCTAssertEqual(CareLevo.buzzer(use: true).encode(), [0x18, 0x01])
+        XCTAssertEqual(try CareLevo.buzzer(use: false).decoder([0x78, 0x05]).resultCode, 5)
+    }
+}

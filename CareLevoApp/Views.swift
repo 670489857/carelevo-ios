@@ -1,0 +1,596 @@
+import SwiftUI
+import CareLevoKit
+
+struct ContentView: View {
+
+    @StateObject private var session = PumpSession()
+    @State private var showActivation = false
+    @State private var showLog = false
+    @State private var confirmDiscard = false
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 16) {
+                    statusCard
+                    if let patch = session.patch {
+                        patchCard(patch)
+                        controlCard
+                    } else {
+                        emptyCard
+                    }
+                    if let error = session.lastError {
+                        errorBanner(error)
+                    }
+                }
+                .padding(20)
+            }
+            .background(Color(.systemGroupedBackground))
+            .navigationTitle("CareLevo")
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        showLog = true
+                    } label: {
+                        Image(systemName: "text.alignleft")
+                    }
+                    .accessibilityLabel("通讯日志")
+                }
+            }
+            .sheet(isPresented: $showLog) {
+                LogView(session: session)
+            }
+            .sheet(isPresented: $showActivation) {
+                ActivationView(session: session)
+            }
+            .confirmationDialog("废弃这片贴片？", isPresented: $confirmDiscard, titleVisibility: .visible) {
+                Button("废弃贴片", role: .destructive) {
+                    Task { await session.discardPatch() }
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("贴片会停止输注并被注销，本机记录同时清除。此操作不可撤销。")
+            }
+        }
+    }
+
+    // MARK: Cards
+
+    private var statusCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                Circle()
+                    .fill(statusColor)
+                    .frame(width: 10, height: 10)
+                Text(session.bluetooth.state.title)
+                    .font(.headline)
+                Spacer()
+                if session.isBusy || session.bluetooth.state == .scanning {
+                    ProgressView()
+                }
+            }
+            if let patch = session.patch {
+                HStack(spacing: 6) {
+                    Text("S/N \(patch.serial)")
+                    Text("·")
+                    Text("固件 \(patch.firmware)")
+                }
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+            } else {
+                Text("还没有绑定贴片")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(18)
+        .background(cardBackground)
+    }
+
+    private var emptyCard: some View {
+        VStack(spacing: 16) {
+            Image(systemName: "sensor.tag.radiowaves.forward")
+                .font(.system(size: 38, weight: .light))
+                .foregroundStyle(.teal)
+            Text("开始激活一片新贴片")
+                .font(.title3.weight(.semibold))
+            Text("先装药、连接贴片，再依次完成自检、贴附与装针。全过程约 5 分钟。")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+            Button {
+                showActivation = true
+            } label: {
+                Text("开始激活")
+                    .font(.headline)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 6)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.teal)
+            .disabled(session.bluetooth.state == .poweredOff)
+        }
+        .padding(24)
+        .frame(maxWidth: .infinity)
+        .background(cardBackground)
+    }
+
+    private func patchCard(_ patch: PatchRecord) -> some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("贴片状态")
+                .font(.headline)
+
+            HStack(spacing: 12) {
+                metric(
+                    title: "剩余胰岛素",
+                    value: session.infusion.map { String(format: "%.2f U", $0.insulinRemaining) } ?? "—"
+                )
+                metric(
+                    title: "已运行",
+                    value: session.infusion.map { duration(minutes: $0.runningMinutes) } ?? "—"
+                )
+            }
+
+            HStack(spacing: 12) {
+                metric(
+                    title: "基础累计",
+                    value: session.infusion.map { String(format: "%.2f U", $0.infusedTotalBasal) } ?? "—"
+                )
+                metric(
+                    title: "大剂量累计",
+                    value: session.infusion.map { String(format: "%.2f U", $0.infusedTotalBolus) } ?? "—"
+                )
+            }
+
+            Divider()
+
+            HStack {
+                Text("基础率")
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text(patch.basalRate > 0 ? String(format: "%.2f U/h", patch.basalRate) : "未设置")
+            }
+            .font(.subheadline)
+
+            HStack {
+                Text("激活时间")
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text(patch.activatedAt, style: .date)
+                Text(patch.activatedAt, style: .time)
+            }
+            .font(.subheadline)
+            .foregroundStyle(.secondary)
+
+            if !session.alarmTitles.isEmpty {
+                Divider()
+                ForEach(session.alarmTitles, id: \.self) { title in
+                    Label(title, systemImage: "exclamationmark.triangle.fill")
+                        .font(.subheadline)
+                        .foregroundStyle(.orange)
+                }
+            }
+        }
+        .padding(18)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(cardBackground)
+    }
+
+    private var controlCard: some View {
+        VStack(spacing: 12) {
+            if !session.bluetooth.isConnected {
+                Button {
+                    Task { await session.reconnect() }
+                } label: {
+                    Label("重新连接贴片", systemImage: "antenna.radiowaves.left.and.right")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.teal)
+                .disabled(session.isBusy)
+            }
+
+            Button {
+                Task { await session.refresh() }
+            } label: {
+                Label("刷新状态", systemImage: "arrow.clockwise")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.bordered)
+            .disabled(session.isBusy || !session.bluetooth.isConnected)
+
+            HStack(spacing: 12) {
+                Menu {
+                    Button("30 分钟") { Task { await session.suspend(minutes: 30) } }
+                    Button("60 分钟") { Task { await session.suspend(minutes: 60) } }
+                    Button("120 分钟") { Task { await session.suspend(minutes: 120) } }
+                    Button("300 分钟") { Task { await session.suspend(minutes: 300) } }
+                } label: {
+                    Label("暂停输注", systemImage: "pause.fill")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .disabled(session.isBusy || !session.bluetooth.isConnected)
+
+                Button {
+                    Task { await session.resume() }
+                } label: {
+                    Label("恢复输注", systemImage: "play.fill")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .disabled(session.isBusy || !session.bluetooth.isConnected)
+            }
+
+            if !session.alarmTitles.isEmpty {
+                Button {
+                    Task { await session.clearAlarm() }
+                } label: {
+                    Label("清除报警", systemImage: "bell.slash")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .disabled(session.isBusy)
+            }
+
+            Button(role: .destructive) {
+                confirmDiscard = true
+            } label: {
+                Label("废弃贴片", systemImage: "trash")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.bordered)
+            .disabled(session.isBusy)
+        }
+        .padding(18)
+        .background(cardBackground)
+    }
+
+    private func errorBanner(_ message: String) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: "exclamationmark.octagon.fill")
+                .foregroundStyle(.red)
+            Text(message)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(14)
+        .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+
+    // MARK: Helpers
+
+    private var cardBackground: some View {
+        RoundedRectangle(cornerRadius: 18, style: .continuous)
+            .fill(Color(.secondarySystemGroupedBackground))
+    }
+
+    private var statusColor: Color {
+        switch session.bluetooth.state {
+        case .ready: return .green
+        case .scanning, .connecting: return .orange
+        case .failed, .poweredOff: return .red
+        case .idle: return .gray
+        }
+    }
+
+    private func metric(title: String, value: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Text(value)
+                .font(.title3.weight(.semibold))
+                .monospacedDigit()
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func duration(minutes: Int) -> String {
+        let hours = minutes / 60
+        let mins = minutes % 60
+        if hours > 0 {
+            return "\(hours) 小时 \(mins) 分"
+        }
+        return "\(mins) 分"
+    }
+}
+
+// MARK: - Log
+
+struct LogView: View {
+    @ObservedObject var session: PumpSession
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 6) {
+                    ForEach(Array(session.logLines.enumerated()), id: \.offset) { _, line in
+                        Text(line)
+                            .font(.system(.caption, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+                .padding(16)
+            }
+            .navigationTitle("通讯日志")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("关闭") { dismiss() }
+                }
+            }
+            .overlay {
+                if session.logLines.isEmpty {
+                    VStack(spacing: 8) {
+                        Image(systemName: "text.alignleft")
+                            .font(.title2)
+                        Text("暂无日志")
+                            .font(.footnote)
+                    }
+                    .foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Activation
+
+struct ActivationView: View {
+
+    @ObservedObject var session: PumpSession
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var step = 0
+    @State private var volume = 100
+    @State private var basalRate = 0.50
+    @State private var didComplete = false
+
+    private let totalSteps = 5
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 22) {
+                ProgressView(value: Double(step + 1), total: Double(totalSteps))
+                    .tint(.teal)
+
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 18) {
+                        stepContent
+                        if let error = session.lastError {
+                            Text(error)
+                                .font(.footnote)
+                                .foregroundStyle(.red)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+
+                actionButton
+            }
+            .padding(24)
+            .navigationTitle("激活新贴片")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("取消") { dismiss() }
+                        .disabled(session.isBusy)
+                }
+            }
+            .alert("激活完成", isPresented: $didComplete) {
+                Button("好") { dismiss() }
+            } message: {
+                Text("贴片已开始按 \(String(format: "%.2f", basalRate)) U/h 输注。")
+            }
+        }
+        .interactiveDismissDisabled(session.isBusy)
+    }
+
+    @ViewBuilder
+    private var stepContent: some View {
+        switch step {
+        case 0: prepareStep
+        case 1: connectStep
+        case 2: safetyStep
+        case 3: attachStep
+        default: needleStep
+        }
+    }
+
+    private var prepareStep: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("装药与参数")
+                .font(.title3.weight(.semibold))
+            Text("用注射器向贴片注入 U-100 速效胰岛素，排净气泡。装药量 50–300 U，必须与贴片实际注入量一致。")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+
+            Stepper(value: $volume, in: 50...300, step: 10) {
+                HStack {
+                    Text("装药量")
+                    Spacer()
+                    Text("\(volume) U")
+                        .monospacedDigit()
+                        .foregroundStyle(.teal)
+                }
+            }
+
+            Stepper(value: $basalRate, in: 0.05...15.0, step: 0.05) {
+                HStack {
+                    Text("基础率")
+                    Spacer()
+                    Text(String(format: "%.2f U/h", basalRate))
+                        .monospacedDigit()
+                        .foregroundStyle(.teal)
+                }
+            }
+            Text("第一版只写入一条 24 小时等速率的基础率程序；分段基础率、大剂量和闭环算法还没做。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private var connectStep: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("连接贴片")
+                .font(.title3.weight(.semibold))
+            Text("撕开贴片包装，按住按键直到指示灯闪烁，然后点下面的按钮搜索。")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+
+            if session.bluetooth.devices.isEmpty {
+                HStack(spacing: 10) {
+                    ProgressView()
+                    Text("正在搜索附近的 CareLevo 贴片…")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.vertical, 8)
+            } else {
+                ForEach(session.bluetooth.devices) { device in
+                    Button {
+                        Task {
+                            await session.connect(device)
+                            if session.patch == nil {
+                                await session.pair(volume: volume)
+                            }
+                            if session.lastError == nil, session.patch != nil {
+                                step = 2
+                            }
+                        }
+                    } label: {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(device.name)
+                                    .font(.subheadline.weight(.medium))
+                                Text("信号 \(device.rssi) dBm")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .foregroundStyle(.tertiary)
+                        }
+                        .padding(14)
+                        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(session.isBusy)
+                }
+            }
+        }
+        .onAppear {
+            if !session.bluetooth.isConnected {
+                session.bluetooth.startScan()
+            }
+        }
+        .onDisappear {
+            session.bluetooth.stopScan()
+        }
+    }
+
+    private var safetyStep: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("安全自检")
+                .font(.title3.weight(.semibold))
+            Text("贴片会顶出一小滴胰岛素并做管路自检。把贴片放在干净的桌面上，针头朝下，不要贴到身体上。")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+
+            if let seconds = session.safetyProgressSeconds {
+                HStack(spacing: 10) {
+                    ProgressView()
+                    Text("自检进行中，约 \(seconds) 秒")
+                        .font(.footnote)
+                }
+            } else {
+                Label("等待开始", systemImage: "checkmark.shield")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private var attachStep: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("贴附")
+                .font(.title3.weight(.semibold))
+            Text("擦干皮肤，避开腰带、疤痕和胰岛素吸收不均的部位。撕掉背胶，贴稳后按压 10 秒，确保四周没有翘边。")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+            Label("贴附完成后，再进入装针步骤", systemImage: "hand.point.up.left")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private var needleStep: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("装针")
+                .font(.title3.weight(.semibold))
+            Text("按下贴片上的装针按钮，把针座推到底。贴片检测到装针成功后会回报，最长等待 120 秒。之后 10 秒开始按设定基础率输注。")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+            if session.isBusy {
+                HStack(spacing: 10) {
+                    ProgressView()
+                    Text("等待贴片回报装针结果…")
+                        .font(.footnote)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var actionButton: some View {
+        switch step {
+        case 0:
+            Button("下一步：连接贴片") { step = 1 }
+                .buttonStyle(.borderedProminent)
+                .tint(.teal)
+                .frame(maxWidth: .infinity)
+        case 1:
+            Button("重新搜索") { session.bluetooth.startScan() }
+                .buttonStyle(.bordered)
+                .disabled(session.isBusy)
+        case 2:
+            Button {
+                Task {
+                    await session.runSafetyCheck()
+                    if session.lastError == nil { step = 3 }
+                }
+            } label: {
+                Text(session.safetyProgressSeconds == nil ? "开始自检" : "自检中…")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.teal)
+            .disabled(session.isBusy)
+        case 3:
+            Button("已贴好，下一步：装针") { step = 4 }
+                .buttonStyle(.borderedProminent)
+                .tint(.teal)
+                .frame(maxWidth: .infinity)
+        default:
+            Button {
+                Task {
+                    await session.insertNeedleAndStart(basalRate: basalRate)
+                    if session.lastError == nil {
+                        didComplete = true
+                    }
+                }
+            } label: {
+                Text(session.isBusy ? "等待装针回报…" : "开始装针并启动")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.teal)
+            .disabled(session.isBusy)
+        }
+    }
+}
